@@ -1,0 +1,95 @@
+@startuml AutoML_Flow_06b_Search_Loop
+' ============================================================
+' 子图 06b：阶段三（上）—— 搜索主循环的「编排层」
+'   一次 trial 从「采样」到「落库」的全过程。
+'   trial 内部的 epoch 循环与剪枝动作见 06c。
+' 上游：06a_Flow_Submit_Init.puml
+' 下游：06c_Flow_Trial_Epochs.puml / 06d_Flow_Report_Reuse.puml
+' ============================================================
+!theme plain
+skinparam backgroundColor #FFFFFF
+skinparam defaultFontName "SimSun"
+skinparam defaultFontSize 14
+skinparam sequence {
+    ArrowColor #000000
+    ParticipantBorderColor #000000
+    ParticipantBackgroundColor #FFFFFF
+    GroupBorderColor #000000
+    GroupHeaderFontStyle bold
+    GroupBackgroundColor #FAFAFA
+    NoteBackgroundColor #FFFDE7
+    NoteBorderColor #000000
+}
+
+title 06b · 搜索主循环（编排层）
+
+participant "Study\nstudy.py" as ST
+participant "Sampler\nrandom / tpe" as SMP
+participant "Pruner\nmedian / hyperband" as PRN
+participant "TrialExecution\nexecution.py" as EXE
+participant "框架资源\nbuild_model_only\nload_dataset" as RES
+database "Storage\nSQLite" as DB
+
+autonumber
+
+loop 预算未耗尽（n_trials 与 timeout 双闸门）
+
+    == 采样 ==
+    ST -> SMP : sample(study, trial, space)
+    alt 已完成试验数 < n_startup_trials(10)
+        SMP -> SMP : 纯随机空间采样（冷启动）
+    else 冷启动结束
+        SMP -> SMP : 分位切分 good/bad\n一维 KDE（log 维度在 ln 空间）\n24 候选取 max ln[l(x)/g(x)]
+    end
+    SMP --> ST : params {lr, optimizer, batch_size,\ndropout, preset}
+
+    == 登记与事件 ==
+    ST -> DB : save_trial(number, params, RUNNING)
+    ST -> ST : 事件入队 trial_start（→ SSE）
+
+    == 准备执行体 ==
+    ST -> EXE : 创建执行体(trial, cfg, dataset_id, device)
+    EXE -> EXE : set_seed(trial.seed())  [M0]
+    note right of EXE
+      种子由 (study.seed, trial.number)
+      派生，保证可复现
+    end note
+    EXE -> RES : build_model_only(cfg["model"])
+    RES --> EXE : model（不写入 _model_store）
+    EXE -> RES : load_dataset_for_training(dataset_id,\nbatch_size, val_split)
+    RES --> EXE : train_loader, val_loader
+    EXE -> EXE : 建 optimizer + SoftmaxWithLoss（现有）
+    note right of EXE
+      [M0] 需先补齐 Dropout 与 LRScheduler，
+      否则搜索空间缺两个关键维度
+    end note
+
+    == 多保真度：确定本段预算 ==
+    ST -> PRN : 查询 rung 资源 r_k
+    PRN --> ST : target_epoch
+    ST -> EXE : run_until(target_epoch)
+    note right of EXE
+      epoch 级细节与剪枝动作
+      见子图 06c
+    end note
+    EXE --> ST : {best, history} 或 raise TrialPruned
+
+    == 落库与收尾 ==
+    alt 正常完成
+        ST -> ST : 优于全局最优 → 更新 best_trial
+        ST -> DB : save_trial(COMPLETE, value,\nvalues{acc, params, latency})
+        ST -> ST : 事件入队 trial_end(COMPLETE)
+    else 被剪枝
+        ST -> DB : save_trial(PRUNED + intermediate)
+        ST -> ST : 事件入队 trial_end(PRUNED)
+    end
+
+end
+
+note over ST, DB
+  该循环每轮 = 一次 trial。
+  被剪枝的 trial 也消耗预算，
+  因此「配置数」与「等效满预算次数」需分开统计。
+end note
+
+@enduml

@@ -1,0 +1,83 @@
+@startuml AutoML_Flow_06a_Submit_Init
+' ============================================================
+' 子图 06a：阶段一「提交搜索请求」+ 阶段二「Study 初始化与断点恢复」
+' 上层总览：06_Flow_Overview.puml
+' 下游阶段：06b_Flow_Search_Loop.puml
+' ============================================================
+!theme plain
+skinparam backgroundColor #FFFFFF
+skinparam defaultFontName "SimSun"
+skinparam defaultFontSize 14
+skinparam sequence {
+    ArrowColor #000000
+    ActorBorderColor #000000
+    ActorBackgroundColor #FFFFFF
+    ParticipantBorderColor #000000
+    ParticipantBackgroundColor #FFFFFF
+    GroupBorderColor #000000
+    GroupHeaderFontStyle bold
+    GroupBackgroundColor #FAFAFA
+    NoteBackgroundColor #FFFDE7
+    NoteBorderColor #000000
+}
+
+title 06a · 提交请求与 Study 初始化
+
+actor "用户" as User
+participant "前端\n自动调参页" as UI
+participant "Router\nautoml.py" as RT
+participant "Service\nautoml_service.py" as SVC
+participant "Study\nstudy.py" as ST
+database "Storage\nSQLite" as DB
+
+autonumber
+
+== 阶段一：提交搜索请求 ==
+
+User -> UI : 选数据集 + 空间 + 采样器/剪枝器 + 预算
+UI -> RT : POST /api/automl/studies
+RT -> RT : 校验 dataset_id\nspace 解析为 SearchSpace\n预算双闸门(n_trials, timeout_s)
+RT -> SVC : start_study(req)
+SVC -> SVC : 创建 StudyTask\n并启动 daemon 线程
+SVC --> RT : study_id
+RT --> UI : {study_id}
+
+UI -> RT : GET /studies/{id}/stream
+note right of UI
+  SSE 长连接建立。
+  之后每 0.5s 轮询事件队列
+  （复用 training.py 的写法）
+end note
+
+== 阶段二：Study 初始化与断点恢复 ==
+
+SVC -> ST : Study(space, sampler, pruner,\ndirection, budget, seed, storage)
+SVC -> DB : create_study(space_json, sampler_json,\npruner_json, seed, budget)
+note right of DB
+  采样器「对象」状态不落盘，
+  resume 时按 JSON 重建，
+  否则采样分布与历史不匹配
+end note
+
+alt load_if_exists 且已有记录
+    ST -> DB : load_trials(study_id)
+    DB --> ST : 历史 trials + intermediate
+    ST -> ST : 恢复 trial 编号\n重建 sampler / pruner(seed)
+else 新建 study
+    ST -> ST : trial 计数从 0 开始
+end
+
+SVC -> ST : 注入 sampler(seed) / pruner(eta=3)
+ST --> SVC : ready
+SVC -> SVC : 事件入队 study_status(running)
+RT -> SVC : drain_queue()（每 0.5s）
+SVC --> RT : [study_status]
+RT --> UI : event: study_status
+
+note over ST, DB
+  这是本阶段唯一的持久化点：
+  若此处失败，后续所有 trial
+  将无法恢复。
+end note
+
+@enduml

@@ -1,0 +1,84 @@
+@startuml AutoML_Flow_06c_Trial_Epochs
+' ============================================================
+' 子图 06c：阶段三（下）—— 单 trial 内部的 epoch 循环与剪枝
+'   只展开 TrialExecution.run_until 的内部控制流。
+' 上游：06b_Flow_Search_Loop.puml
+' ============================================================
+!theme plain
+skinparam backgroundColor #FFFFFF
+skinparam defaultFontName "SimSun"
+skinparam defaultFontSize 14
+skinparam sequence {
+    ArrowColor #000000
+    ParticipantBorderColor #000000
+    ParticipantBackgroundColor #FFFFFF
+    GroupBorderColor #000000
+    GroupHeaderFontStyle bold
+    GroupBackgroundColor #FAFAFA
+    NoteBackgroundColor #FFFDE7
+    NoteBorderColor #000000
+}
+
+title 06c · 单 trial 内部：epoch 循环与剪枝
+
+participant "Study\nstudy.py" as ST
+participant "TrialExecution\nexecution.py" as EXE
+participant "Trainer\ntrain/trainer.py" as TR
+participant "Pruner\nmedian / hyperband" as PRN
+
+autonumber
+
+== 进入 run_until(target_epoch) ==
+EXE -> EXE : 记录 done（上次已训 epoch 数）\n确定本段目标 target_epoch
+note right of EXE
+  分段续训：同一个 model / optimizer
+  实例，靠 fit(start_epoch=done) 接着练，
+  这是 SHA / Hyperband 的前提
+end note
+
+loop 逐 epoch（从 done 到 target_epoch）
+    EXE -> TR : fit(epochs=target_epoch,\nstart_epoch=done, verbose=False)
+    activate TR
+    TR -> TR : _one_step(train, training=True)\n前向 → 反向 → optimizer.step()
+    TR -> TR : _one_step(val, training=False)
+    note right of TR
+      [M0] 早停分支的 f-string 会崩：
+      f"{x:.4f if cond else y:.4f}"
+      本流程不启用框架早停，
+      由 Pruner 统一裁剪
+    end note
+    TR -> EXE : on_epoch_end({epoch, val_acc, val_loss})
+    deactivate TR
+
+    EXE -> EXE : 更新 best_value、记录 history
+    EXE -> ST : trial.report(val_acc, step)
+
+    ST -> PRN : should_prune(step, value)
+    alt 低于同期中位数 / 未晋级（且 step > warmup）
+        PRN --> ST : True
+        ST -> EXE : 剪枝
+        EXE -> TR : request_stop()
+        note right of TR
+          现有机制：在 epoch 边界生效，
+          安全退出、不抛异常
+        end note
+        TR --> EXE : 本段结束
+        EXE --> ST : raise TrialPruned
+        note right of EXE
+          本 trial 到此终止，
+          回到 06b 的主循环取下一个配置
+        end note
+    else 继续训练
+        PRN --> ST : False
+        ST -> EXE : 继续下一个 epoch
+        EXE -> ST : 事件入队 epoch(number, epoch,\nval_acc, val_loss)
+    end
+end
+
+note over ST, PRN
+  剪枝误杀风险：
+  学习率过大时前 1–2 epoch 可能暂时更差，
+  因此 n_warmup_steps 取 1–2，前两轮不判剪枝。
+end note
+
+@enduml

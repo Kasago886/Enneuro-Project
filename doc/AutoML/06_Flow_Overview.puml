@@ -1,0 +1,69 @@
+@startuml AutoML_Flow_Overview
+' ============================================================
+' 总览时序图：AutoML 一次完整流程（五阶段的导航图）
+' 阶段细节见：
+'   06a_Flow_Submit_Init.puml      提交与初始化
+'   06b_Flow_Search_Loop.puml      搜索主循环（编排层）
+'   06c_Flow_Trial_Epochs.puml     单 trial 内部（epoch 层）
+'   06d_Flow_Report_Reuse.puml     收尾报告与复用
+' ============================================================
+!theme plain
+skinparam backgroundColor #FFFFFF
+skinparam defaultFontName "SimSun"
+skinparam defaultFontSize 14
+skinparam sequence {
+    ArrowColor #000000
+    ParticipantBorderColor #000000
+    ParticipantBackgroundColor #FFFFFF
+    GroupBorderColor #000000
+    GroupHeaderFontStyle bold
+    GroupBackgroundColor #FAFAFA
+    NoteBackgroundColor #FFFDE7
+    NoteBorderColor #000000
+}
+
+title AutoML 一次完整流程（总览）
+
+actor "用户" as User
+participant "前端\n自动调参页" as UI
+participant "Router + Service\nweb_server" as WEB
+participant "Study\n搜索编排" as ST
+participant "Sampler / Pruner\n决策" as DEC
+participant "TrialExecution + Trainer\n执行" as RUN
+database "Storage\nSQLite" as DB
+
+autonumber
+
+== ① 提交与初始化（→ 06a） ==
+User -> UI : 配置空间 / 采样器 / 预算
+UI -> WEB : POST /studies
+WEB -> ST : 创建 Study（含断点恢复）
+ST -> DB : 落盘 meta（space/sampler/seed/budget）
+WEB --> UI : study_id + SSE 通道
+
+== ② 搜索主循环（→ 06b / 06c） ==
+loop 预算未耗尽（每个 trial 一轮）
+    ST -> DEC : 采样参数 / 判定是否剪枝
+    DEC --> ST : params / prune?
+    ST -> RUN : run_until(target_epoch)
+    RUN --> ST : 逐 epoch 回报验证指标
+    ST -> DB : 记录 trial 与中间值
+    ST --> UI : SSE: trial_start / epoch / trial_end
+end
+
+== ③ 收尾与重要性（→ 06d） ==
+ST -> ST : 汇总成本 + 参数重要性
+ST --> UI : SSE: study_done
+
+== ④ 查看报告（→ 06d） ==
+User -> UI : 打开报告
+UI -> WEB : GET /report
+WEB --> UI : 优化曲线 / 平行坐标 / 重要性
+
+== ⑤ 复用最佳模型（→ 06d） ==
+User -> UI : 点击「用于训练」
+UI -> WEB : POST /best/build
+WEB -> RUN : 按最佳配置构建模型
+WEB --> UI : model_id → 进入既有训练流程
+
+@enduml

@@ -1,0 +1,81 @@
+@startuml AutoML_Flow_06d_Report_Reuse
+' ============================================================
+' 子图 06d：阶段四「收尾、重要性与报告」+ 阶段五「复用最佳模型」
+' 上游：06b_Flow_Search_Loop.puml（主循环结束）
+' ============================================================
+!theme plain
+skinparam backgroundColor #FFFFFF
+skinparam defaultFontName "SimSun"
+skinparam defaultFontSize 14
+skinparam sequence {
+    ArrowColor #000000
+    ActorBorderColor #000000
+    ActorBackgroundColor #FFFFFF
+    ParticipantBorderColor #000000
+    ParticipantBackgroundColor #FFFFFF
+    GroupBorderColor #000000
+    GroupHeaderFontStyle bold
+    GroupBackgroundColor #FAFAFA
+    NoteBackgroundColor #FFFDE7
+    NoteBorderColor #000000
+}
+
+title 06d · 收尾报告与复用最佳模型
+
+actor "用户" as User
+participant "前端\n自动调参页" as UI
+participant "Router\nautoml.py" as RT
+participant "Study\nstudy.py" as ST
+participant "Importance\nimportance.py" as IMP
+participant "ModelRegistry" as MR
+
+autonumber
+
+== 阶段四：收尾与重要性 ==
+
+ST -> ST : 汇总：总数 / 剪枝数 / 失败数\n等效满预算 epoch vs 实际消耗
+ST -> IMP : param_importances(trials)
+IMP -> IMP : 单因素方差分解\nR2 = SS_between / SS_total\n+ 两两交互项
+IMP --> ST : {lr: 0.52, l2_lambda: 0.21, ...}
+ST -> ST : 事件入队 study_done(best)
+
+RT -> ST : drain_queue()（每 0.5s）
+ST --> RT : [study_done]
+RT --> UI : event: study_done
+
+== 查看报告 ==
+User -> UI : 打开报告
+UI -> RT : GET /studies/{id}/report?format=markdown
+RT -> ST : export("markdown")
+ST --> RT : 报告文本 + 四图数据
+RT --> UI : 渲染
+note right of UI
+  固定四图：优化历史 /
+  平行坐标(top-10) /
+  参数重要性 / 中间值曲线
+end note
+note right of ST
+  报告中的最终精度必须来自
+  未参与搜索的 held-out 测试集，
+  否则存在选择偏差（虚高）。
+end note
+
+== 阶段五：复用最佳模型 ==
+
+User -> UI : 点击「用于训练」
+UI -> RT : POST /studies/{id}/best/build
+RT -> ST : best_trial().params["model"]
+RT -> MR : build_model_from_config(best_cfg)
+MR -> MR : 写入 _model_store
+MR --> RT : model_id
+RT --> UI : {model_id, config}
+
+UI -> RT : POST /api/training/start\n{model_id, dataset_id, epochs}
+RT --> UI : {task_id}
+note right of RT
+  此后进入既有训练 / 推理 /
+  Grad-CAM 流程
+  （web_server.routers.training）
+end note
+
+@enduml
